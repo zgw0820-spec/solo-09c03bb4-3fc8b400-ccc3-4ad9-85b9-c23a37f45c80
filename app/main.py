@@ -18,20 +18,24 @@
 2. FINALIZE 期间会对被摘分区持 ACCESS EXCLUSIVE 锁并等待老快照；任何
    “先持快照、再请求该分区锁”的事务（哪怕只是 pg_get_expr(relpartbound)
    或 count(*) 查该分区）都会与它形成死锁，且 FINALIZE 会自我了断。
-   因此轮询接口一律不打开分区表：边界取自注册表，行数统计走独立连接并
-   设置 lock_timeout=800ms（小于 deadlock_timeout=1s，保证退让的是自己）。
+   因此轮询接口一律不打开分区表：边界取自注册表；行数统计改为后台异步、
+   每实例最多 2 条并发，每条在独立事务里把 statement_timeout 与
+   lock_timeout 都限制在 800ms（含等锁，小于 deadlock_timeout=1s），
+   拿不到锁就退让显示「—」，保证退让的永远是我们。
 """
 import os
 import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import psycopg
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
+from psycopg import sql
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
@@ -43,6 +47,14 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # 轮询/查询连接的锁等待上限：必须小于 deadlock_timeout(默认1s)，
 # 保证与 FINALIZE 竞争时永远是我们退让，摘除作业绝不当死锁牺牲品。
 POLL_LOCK_TIMEOUT_MS = 800
+# 异步行数统计：每个服务实例最多两条并发，每条（含等锁）最多 800ms。
+# 同样必须小于 deadlock_timeout，避免拖住 FINALIZE 摘除。
+ROW_COUNT_TIMEOUT_MS = int(os.environ.get("ROW_COUNT_TIMEOUT_MS", "800"))
+ROW_COUNT_MAX_CONCURRENCY = int(os.environ.get("ROW_COUNT_MAX_CONCURRENCY", "2"))
+# 成功结果在这个窗口内视为新鲜，不必重复统计；过期后仍可先展示旧值，
+# 同时后台重算。失败/超时/表被锁则立即置空，页面显示“—”。
+ROW_COUNT_TTL_S = float(os.environ.get("ROW_COUNT_TTL_S", "2.0"))
+ROW_COUNT_APP_NAME = "row_count_job"
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -97,6 +109,23 @@ def partition_state(c, month: str) -> str:
     return "detached" if exists else "missing"
 
 
+# 查询目录时顺带判断“是否被 ACCESS EXCLUSIVE 锁住”：行数统计只需要
+# ACCESS SHARE 锁，只与 ACCESS EXCLUSIVE 冲突；排队中的 ACCESS EXCLUSIVE
+# 请求也会把后来的 ACCESS SHARE 顶在队列后面。提前识别可让页面立刻显示
+# “—”，并把宝贵的统计名额留给其他月份。pg_locks 同样是系统目录，不碰月表。
+# 已授予和正在排队的 ACCESS EXCLUSIVE 都算：后者同样会让新统计排队。
+_BLOCKED_JOIN = """
+    LEFT JOIN (
+        SELECT relation
+        FROM pg_locks
+        WHERE locktype = 'relation' AND mode = 'AccessExclusiveLock'
+          AND relation IS NOT NULL
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+        GROUP BY relation
+    ) ax ON ax.relation = c.oid
+"""
+
+
 def fetch_partitions(c):
     """仍挂接在父表上的分区（含待完成）。只读系统目录，绝不打开分区表。
 
@@ -105,12 +134,15 @@ def fetch_partitions(c):
     边界改从注册表取。
     """
     return c.execute(
-        """
-        SELECT c.relname AS name, i.inhdetachpending AS pending
+        f"""
+        SELECT c.relname AS name, c.oid, c.relfilenode,
+               i.inhdetachpending AS pending,
+               (ax.relation IS NOT NULL) AS blocked
         FROM pg_inherits i
         JOIN pg_class c  ON c.oid = i.inhrelid
         JOIN pg_class p  ON p.oid = i.inhparent
         JOIN pg_namespace n ON n.oid = p.relnamespace
+        {_BLOCKED_JOIN}
         WHERE p.relname = %s AND n.nspname = 'public'
         ORDER BY c.relname
         """,
@@ -122,10 +154,12 @@ def fetch_archives(c):
     """已摘下、仍以独立表存在的月表（只读目录）。"""
     like = PARENT.replace("_", "\\_") + "\\_%"
     return c.execute(
-        """
-        SELECT c.relname AS name
+        f"""
+        SELECT c.relname AS name, c.oid, c.relfilenode,
+               (ax.relation IS NOT NULL) AS blocked
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
+        {_BLOCKED_JOIN}
         WHERE n.nspname = 'public' AND c.relkind = 'r'
           AND c.relname LIKE %s
           AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)
@@ -150,12 +184,164 @@ def fetch_registry(c) -> dict:
     }
 
 
-def safe_count(c, name: str):
-    """精确行数；拿不到锁（摘除进行中）就退让返回 None，绝不死等。"""
+# ---------------------------------------------------------------- 异步行数统计
+#
+# 页面状态只读系统目录，绝不等待行数。行数由后台线程池补算：
+# - 每个服务实例最多 ROW_COUNT_MAX_CONCURRENCY(=2) 条并发；
+# - 每条语句 statement_timeout/lock_timeout 均为 800ms（等锁时间也计入），
+#   小于 deadlock_timeout(1s)，与 FINALIZE 竞争时永远是我们退让；
+# - 同一张表在查或排队时只保留一个任务（按 (表名, 表身份) 去重）；
+# - 缓存键带上 (oid, relfilenode)：月表被删、按同名补建后，旧表结果不会
+#   回填到新表；
+# - 某月超时/失败只影响它自己，其他月份照常计算。
+
+class _RowCountEntry:
+    __slots__ = ("ident", "rows", "status", "captured_at")
+
+    def __init__(self, ident, rows, status, captured_at):
+        self.ident = ident
+        self.rows = rows
+        self.status = status          # ok / blocked / timeout / error / missing
+        self.captured_at = captured_at
+
+
+_ROW_COUNT_LOCK = threading.Lock()
+_ROW_COUNT_CACHE: dict[str, _RowCountEntry] = {}
+# 正在查/排队的任务：表名 -> 发起时的表身份 (oid, relfilenode)
+_ROW_COUNT_INFLIGHT: dict[str, tuple[int, int]] = {}
+# 目录中当前认到的表身份：旧任务回写前比对，防止其覆盖同名新表的结果
+_ROW_COUNT_LIVE: dict[str, tuple[int, int]] = {}
+_ROW_COUNT_POOL = ThreadPoolExecutor(
+    max_workers=max(1, ROW_COUNT_MAX_CONCURRENCY),
+    thread_name_prefix="row-count",
+)
+
+
+def _set_budget(c, deadline: float):
+    """把本事务剩余时间设为 statement_timeout 与 lock_timeout（单次往返）。
+
+    两者都限制在 800ms 以内且不断缩短，保证一条行数查询（含等锁）不会
+    超过 ROW_COUNT_TIMEOUT_MS，也远小于 deadlock_timeout(1s)。
+    """
+    budget_ms = max(1, int((deadline - time.monotonic()) * 1000))
+    c.execute("SELECT set_config('statement_timeout', %s, true),"
+              "       set_config('lock_timeout', %s, true)",
+              (f"{budget_ms}ms", f"{budget_ms}ms"))
+
+
+def _lookup_ident(c, name: str):
+    row = c.execute(
+        """
+        SELECT c.oid, c.relfilenode
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relname = %s AND c.relkind = 'r'
+        """,
+        (name,),
+    ).fetchone()
+    return None if not row else (row["oid"], row["relfilenode"])
+
+
+def _row_count_worker(name: str, ident: tuple[int, int]):
+    """在独立连接上统计一张表的行数，任何失败都只影响本表。
+
+    单条查询总时限 = ROW_COUNT_TIMEOUT_MS(=800ms)，含等锁时间：每个语句前
+    按剩余预算重设 statement_timeout/lock_timeout。统计前后各核对一次
+    (oid, relfilenode)，月表被删除并按原名补建时旧任务的结果直接作废。
+    """
+    rows, status = None, "error"
+    c = None
     try:
-        return c.execute(f'SELECT count(*) AS n FROM "{name}"').fetchone()["n"]
+        deadline = time.monotonic() + ROW_COUNT_TIMEOUT_MS / 1000.0
+        c = psycopg.connect(
+            DB_DSN, autocommit=False, row_factory=dict_row,
+            application_name=ROW_COUNT_APP_NAME, connect_timeout=1,
+        )
+        _set_budget(c, deadline)
+        pre = _lookup_ident(c, name)
+        if pre != ident:
+            status = "stale"       # 排队期间表已消失/重建，不统计、不写缓存
+        else:
+            _set_budget(c, deadline)
+            row = c.execute(
+                sql.SQL("SELECT count(*) AS n FROM {}").format(sql.Identifier(name))
+            ).fetchone()
+            _set_budget(c, deadline)
+            if _lookup_ident(c, name) != ident:
+                status = "stale"   # 统计期间表被删除/同名重建，丢弃结果
+            else:
+                rows, status = row["n"], "ok"
+        c.rollback()
+    except psycopg.errors.LockNotAvailable:
+        status = "blocked"
+    except psycopg.errors.QueryCanceled:
+        status = "timeout"
+    except psycopg.errors.UndefinedTable:
+        status = "missing"
     except Exception:
-        return None
+        status = "error"
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+        with _ROW_COUNT_LOCK:
+            if _ROW_COUNT_INFLIGHT.get(name) == ident:
+                del _ROW_COUNT_INFLIGHT[name]
+            # 仅当结果对应目录中当前的这张表时才写入缓存：
+            # 旧任务晚到时不覆盖同名新表，目录尚未认到的身份也不写。
+            if status != "stale" and _ROW_COUNT_LIVE.get(name) == ident:
+                _ROW_COUNT_CACHE[name] = _RowCountEntry(
+                    ident, rows, status, time.monotonic()
+                )
+
+
+def _submit_locked(name: str, ident: tuple[int, int]):
+    """调用方须持有 _ROW_COUNT_LOCK。同一张表（同一身份）只保留一个任务。
+
+    以 (表名, 身份) 去重：同表重复刷新不会叠加；而删表后同名补建属于
+    另一张表，可以立刻为新表安排统计（旧任务的结果会因身份不符被丢弃）。
+    """
+    if _ROW_COUNT_INFLIGHT.get(name) == ident:
+        return
+    _ROW_COUNT_INFLIGHT[name] = ident
+    try:
+        _ROW_COUNT_POOL.submit(_row_count_worker, name, ident)
+    except Exception:
+        _ROW_COUNT_INFLIGHT.pop(name, None)
+
+
+def row_counts_for(targets):
+    """非阻塞地取得行数。
+
+    targets: [(表名, (oid, relfilenode), blocked)]，blocked 表示系统目录显示
+    该表正被 ACCESS EXCLUSIVE 锁占用（统计必然等锁），此时显示「—」且不浪费
+    并发名额去排队。缓存结果新鲜就直接用；过期则先展示旧值并在后台重算。
+    """
+    now = time.monotonic()
+    live = {name: ident for name, ident, _ in targets}
+    out = {}
+    with _ROW_COUNT_LOCK:
+        # 记录目录当前认到的表身份，供后台任务回写前比对
+        _ROW_COUNT_LIVE.clear()
+        _ROW_COUNT_LIVE.update(live)
+        # 删除已不存在或身份已变的缓存（删表/同名重建后绝不回填旧值）
+        for name in list(_ROW_COUNT_CACHE):
+            if name not in live or _ROW_COUNT_CACHE[name].ident != live[name]:
+                del _ROW_COUNT_CACHE[name]
+        for name, ident, blocked in targets:
+            e = _ROW_COUNT_CACHE.get(name)
+            if blocked:
+                out[name] = None
+                if e is not None:
+                    # 锁期间数据可能变化，标记过期：锁释放后的刷新立即重算
+                    e.captured_at = 0.0
+                continue
+            out[name] = e.rows if (e is not None and e.status == "ok") else None
+            need = e is None or e.status != "ok" or (now - e.captured_at) > ROW_COUNT_TTL_S
+            if need:
+                _submit_locked(name, ident)
+    return out
 
 
 def ensure_current_partition(c):
@@ -281,7 +467,11 @@ async def lifespan(app: FastAPI):
     wait_for_db()
     with connect() as c:
         ensure_current_partition(c)
-    yield
+    try:
+        yield
+    finally:
+        # 退出时不再接收新统计；在跑的（≤800ms）自行结束，不阻塞关停
+        _ROW_COUNT_POOL.shutdown(wait=False, cancel_futures=True)
 
 
 app = FastAPI(title="网关日志分区运维台", lifespan=lifespan)
@@ -315,18 +505,19 @@ def state():
                    EXTRACT(EPOCH FROM now() - xact_start)::int AS xact_age_s,
                    left(query, 72) AS query
             FROM pg_stat_activity
-            WHERE application_name IN ('long_query_sim', 'detach_job')
+            WHERE application_name IN ('long_query_sim', 'detach_job', 'lock_demo')
             ORDER BY application_name
             """
         ).fetchall()
-    # 行数统计：独立连接 + lock_timeout 退让（会打开分区表，必须自我限制）
-    names = [p["name"] for p in parts] + [a["name"] for a in archives]
-    counts = {}
-    if names:
-        with connect() as cc:
-            cc.execute(f"SET lock_timeout = '{POLL_LOCK_TIMEOUT_MS}ms'")
-            for n in names:
-                counts[n] = safe_count(cc, n)
+    # 行数：后台补算，接口绝不等待；被 ACCESS EXCLUSIVE 锁住的表直接显示「—」
+    targets = [
+        (p["name"], (p["oid"], p["relfilenode"]), bool(p["blocked"]))
+        for p in parts
+    ] + [
+        (a["name"], (a["oid"], a["relfilenode"]), bool(a["blocked"]))
+        for a in archives
+    ]
+    counts = row_counts_for(targets)
     return {
         "now": now_iso(), "parent": PARENT,
         "partitions": [{
@@ -334,10 +525,12 @@ def state():
             "bounds": registry.get(month_of(p["name"]), {}).get("bounds", ""),
             "state": "pending" if p["pending"] else "attached",
             "rows": counts.get(p["name"]),
+            "blocked": bool(p["blocked"]),
         } for p in parts],
         "archives": [{
             "name": a["name"], "month": month_of(a["name"]),
             "state": "detached", "rows": counts.get(a["name"]),
+            "blocked": bool(a["blocked"]),
         } for a in archives],
         "jobs": job_list(), "activity": activity,
     }
@@ -415,8 +608,8 @@ def archive(month: str, limit: int = 20):
                 f'SELECT id, ts, gateway, level, message FROM "{name}" '
                 "ORDER BY ts DESC LIMIT %s", (limit,),
             ).fetchall()
-    except psycopg.errors.LockTimeout:
-        raise HTTPException(409, f"月表 {name} 正被摘除操作锁定，请稍后重试")
+    except psycopg.errors.LockNotAvailable:
+        raise HTTPException(409, f"月表 {name} 正被其他操作锁定（如摘除/演练锁），请稍后重试")
     return {"table": name, "state": st, "total": total, "rows": rows}
 
 
@@ -448,6 +641,95 @@ def cancel_long_query():
             "WHERE application_name = 'long_query_sim' AND pid <> pg_backend_pid()"
         ).fetchall()
     return {"cancelled": sum(1 for r in rows if r["ok"])}
+
+
+class LockDemoReq(BaseModel):
+    seconds: int = 30
+    month: str | None = None
+
+
+def lock_demo_worker(jid: str, month: str, seconds: int):
+    """演示：像在线维护那样对旧月表持 ACCESS EXCLUSIVE 锁。
+
+    仅用于在本机演示“锁住旧月表时刷新页面”：行数统计需要 ACCESS SHARE，
+    与它冲突；页面应立刻显示「—」并保持目录状态可见，而不是卡住。
+    """
+    name = part_name(month)
+    c = None
+    try:
+        c = connect_txn()
+        c.execute("SET application_name = 'lock_demo'")
+        c.execute(
+            sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(
+                sql.Identifier(name))
+        )
+        set_job(jid, status="running", pid=c.info.backend_pid,
+                detail=f"已锁住 {name}（ACCESS EXCLUSIVE）{seconds}s")
+        c.execute("SELECT pg_sleep(%s)", (seconds,))
+        c.commit()
+        set_job(jid, status="done", detail=f"{name} 锁已释放")
+    except Exception as e:
+        msg = str(e).strip()
+        status = "cancelled" if "cancel" in msg.lower() else "error"
+        set_job(jid, status=status, detail=msg)
+    finally:
+        if c is not None:
+            c.close()
+
+
+@app.post("/api/simulate/table-lock")
+def simulate_table_lock(req: LockDemoReq):
+    check_month(req.month or "")
+    seconds = max(1, min(req.seconds, 3600))
+    month = req.month
+    if partition_state_with_new_conn(month) == "missing":
+        raise HTTPException(404, f"月表 {part_name(month)} 不存在")
+    if running_job("lock_demo"):
+        raise HTTPException(409, "已有锁定演练进行中")
+    jid = new_job("lock_demo", f"锁住 {part_name(month)} {seconds}s")
+    threading.Thread(target=lock_demo_worker, args=(jid, month, seconds), daemon=True).start()
+    return {"job_id": jid, "month": month, "seconds": seconds}
+
+
+def partition_state_with_new_conn(month: str) -> str:
+    with connect() as c:
+        return partition_state(c, month)
+
+
+@app.post("/api/simulate/table-lock/cancel")
+def cancel_table_lock():
+    with connect() as c:
+        rows = c.execute(
+            "SELECT pid, pg_cancel_backend(pid) AS ok FROM pg_stat_activity "
+            "WHERE application_name = 'lock_demo' AND pid <> pg_backend_pid()"
+        ).fetchall()
+    return {"cancelled": sum(1 for r in rows if r["ok"])}
+
+
+@app.post("/api/simulate/recreate/{month}")
+def simulate_recreate(month: str):
+    """演示“月表被删并按原名补建”：删掉已摘下的物理月表，再建一张同名的空表。
+
+    仅允许对已摘下（归档）月份执行，避免误删仍挂接的数据。补建后的新表
+    (oid, relfilenode) 与旧表不同，行数统计会重新计算，绝不回填旧值。
+    """
+    check_month(month)
+    name = part_name(month)
+    with connect() as c:
+        st = partition_state(c, month)
+        if st != "detached":
+            raise HTTPException(409, f"仅支持已摘下的月表（当前 {st}），请先摘除")
+        c.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier(name)))
+        c.execute(
+            sql.SQL(
+                "CREATE TABLE {} ("
+                "id bigint GENERATED ALWAYS AS IDENTITY, "
+                "ts timestamptz NOT NULL, gateway text NOT NULL, "
+                "level text NOT NULL, message text NOT NULL, "
+                "PRIMARY KEY (ts, id))"
+            ).format(sql.Identifier(name))
+        )
+    return {"recreated": name, "rows_expected": 0}
 
 
 @app.post("/api/reset")

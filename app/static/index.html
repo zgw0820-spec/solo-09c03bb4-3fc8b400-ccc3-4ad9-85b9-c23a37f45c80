@@ -23,6 +23,7 @@
   .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; color: #fff; }
   .b-attached { background: var(--green); } .b-pending { background: var(--orange); }
   .b-detached { background: var(--gray); }
+  .b-locked   { background: var(--red); }
   .b-running  { background: var(--blue); }  .b-done { background: var(--green); }
   .b-error, .b-cancelled { background: var(--red); }
   button { font-size: 13px; padding: 5px 12px; border: 1px solid #d0d7de; border-radius: 6px;
@@ -50,15 +51,15 @@
 <main>
 
 <section>
-  <h2>分区状态 <span class="hint">来自 pg_inherits / pg_class，每 3 秒自动刷新；进程重启后依然准确；行数显示 — 表示统计主动退让（摘除进行中）</span></h2>
+  <h2>分区状态 <span class="hint">来自 pg_inherits / pg_class，每 3 秒自动刷新；进程重启后依然准确；行数由后台异步补算（单次 800ms、含等锁），暂缺显示「—」，锁定解除后的刷新会自动补上</span></h2>
   <table id="part-table">
-    <thead><tr><th>分区</th><th>月份</th><th>范围</th><th>状态</th><th>行数</th><th>操作</th></tr></thead>
+    <thead><tr><th>分区</th><th>月份</th><th>范围</th><th>状态</th><th>行数</th><th>锁定</th><th>操作</th></tr></thead>
     <tbody></tbody>
   </table>
   <div id="arch-wrap" style="margin-top:10px; display:none">
     <div class="muted" style="margin-bottom:4px">已摘下的归档月表（独立表，可单独查询，不再出现在在线查询里）：</div>
     <table id="arch-table">
-      <thead><tr><th>月表</th><th>月份</th><th>状态</th><th>行数</th><th>操作</th></tr></thead>
+      <thead><tr><th>月表</th><th>月份</th><th>状态</th><th>行数</th><th>锁定</th><th>操作</th></tr></thead>
       <tbody></tbody>
     </table>
   </div>
@@ -70,11 +71,17 @@
   <button onclick="startLongQuery()">模拟旧月长查询</button>
   <input id="lq-sec" type="number" value="120" min="5" max="3600"> 秒
   <button class="warn" onclick="cancelLongQuery()">取消长查询</button>
+  <button onclick="lockOldMonth()">锁住旧月表（演示）</button>
+  <input id="lock-sec" type="number" value="30" min="5" max="3600"> 秒
+  <button onclick="unlockOldMonth()">释放演示锁</button>
   <button onclick="resetAll()">复位：重新挂接已摘月份</button>
   <button onclick="refresh()">立即刷新</button>
   <div class="muted" style="margin-top:6px">
     流程演示：先“模拟旧月长查询”→ 对旧月点“摘除”→ 摘除停在“待完成”期间点“写入本月日志”（应毫秒级返回，不被阻塞）→
-    “取消长查询”后摘除自动完成。中途重启服务可观察到状态仍是“待完成”，再点“重试完成摘除”即可续做。
+    “取消长查询”后摘除自动完成。中途重启服务可观察到状态仍是“待完成”，再点“重试完成摘除”即可续做。<br>
+    行数演示：点“锁住旧月表”（模拟在线维护持 ACCESS EXCLUSIVE 锁）→ 旧月行数立即变为「—」，页面其余状态照常刷新；
+    释放锁后下一次刷新自动补回实际行数。删除并按原名补建月表（`POST /api/simulate/recreate/{month}`）后，
+    新表的行数会重新统计，绝不会沿用旧表的值。
   </div>
 </section>
 
@@ -117,6 +124,10 @@
 <script>
 const $ = s => document.querySelector(s);
 const STATE_LABEL = { attached: '挂接中', pending: '待完成', detached: '已摘下' };
+let busy = false;            // 上一次刷新未返回时不再叠加请求
+let refreshQueued = false;   // 自动刷新被跳过时，最多补一次
+let state_snapshot = [];     // 最近一次分区列表，供“锁住旧月表”选取目标
+let quickRetries = 0;        // 行数尚在后台补算时的快速补刷次数（有上限）
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -133,12 +144,28 @@ function fmtRows(rows) {
   if (!rows || !rows.length) return '（0 行）';
   return rows.map(r => `${r.ts}  ${r.gateway}  ${r.level}  #${r.id}  ${r.message}`).join('\n');
 }
+function lockCell(p) {
+  return p.blocked
+    ? '<span class="badge b-locked" title="正被 ACCESS EXCLUSIVE 锁占用，行数统计已退让">锁定中</span>'
+    : '<span class="muted">—</span>';
+}
 
 async function refresh() {
+  if (busy) { refreshQueued = true; return; }
+  busy = true;
+  try { await render(); }
+  finally {
+    busy = false;
+    if (refreshQueued) { refreshQueued = false; setTimeout(refresh, 300); }
+  }
+}
+
+async function render() {
   let st;
   try { st = await api('/api/state'); }
   catch (e) { $('#now').textContent = '后端不可达: ' + e.message; return; }
   $('#now').textContent = '服务端时间 ' + st.now;
+  state_snapshot = st.partitions;
 
   const pb = $('#part-table tbody'); pb.innerHTML = '';
   const fmtN = n => n === null || n === undefined ? '—' : n;
@@ -149,10 +176,10 @@ async function refresh() {
     pb.insertAdjacentHTML('beforeend',
       `<tr><td>${esc(p.name)}</td><td>${p.month}</td><td class="muted">${esc(p.bounds)}</td>
        <td><span class="badge b-${p.state}">${STATE_LABEL[p.state]}</span></td>
-       <td>${fmtN(p.rows)}</td><td>${btn}</td></tr>`);
+       <td>${fmtN(p.rows)}</td><td>${lockCell(p)}</td><td>${btn}</td></tr>`);
   }
   if (!st.partitions.length)
-    pb.innerHTML = '<tr><td colspan="6" class="muted">（父表当前没有挂接任何分区）</td></tr>';
+    pb.innerHTML = '<tr><td colspan="7" class="muted">（父表当前没有挂接任何分区）</td></tr>';
 
   $('#arch-wrap').style.display = st.archives.length ? 'block' : 'none';
   const ab = $('#arch-table tbody'); ab.innerHTML = '';
@@ -160,7 +187,8 @@ async function refresh() {
     ab.insertAdjacentHTML('beforeend',
       `<tr><td>${esc(a.name)}</td><td>${a.month}</td>
        <td><span class="badge b-detached">已摘下</span></td>
-       <td>${fmtN(a.rows)}</td><td><button onclick="queryArchive('${a.month}')">查询该月</button></td></tr>`);
+       <td>${fmtN(a.rows)}</td><td>${lockCell(a)}</td>
+       <td><button onclick="queryArchive('${a.month}')">查询该月</button></td></tr>`);
   }
 
   const sel = $('#arch-month'); const cur = sel.value;
@@ -183,6 +211,17 @@ async function refresh() {
        <td>${a.xact_age_s ?? ''}</td><td class="muted">${esc(a.query)}</td></tr>`);
   }
   if (!st.activity.length) ac.innerHTML = '<tr><td colspan="6" class="muted">（无）</td></tr>';
+
+  // 行数由后台补算：若有「未锁定但还没算出行数」的月份，短暂补刷一次，
+  // 让数字在首帧后就出现（有上限，避免无谓轮询）。
+  const pending = [...st.partitions, ...st.archives]
+    .some(x => !x.blocked && (x.rows === null || x.rows === undefined));
+  if (pending && quickRetries < 3) {
+    quickRetries += 1;
+    setTimeout(() => { if (!busy) refresh(); }, 350 * quickRetries);
+  } else if (!pending) {
+    quickRetries = 0;
+  }
 }
 
 async function detach(month) {
@@ -218,6 +257,28 @@ async function resetAll() {
     toast('复位完成：重新挂接 ' + (r.reattached.join(', ') || '无')); }
   catch (e) { toast('复位失败: ' + e.message); }
   refresh();
+}
+async function lockOldMonth() {
+  const month = oldMonth();
+  if (!month) { toast('没有可锁的旧月表'); return; }
+  const seconds = parseInt($('#lock-sec').value || '30', 10);
+  try { await api('/api/simulate/table-lock', { method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ month, seconds }) });
+    toast(`已锁住 ${month} 的月表 ${seconds} 秒`); } catch (e) { toast(e.message); }
+  refresh();
+}
+async function unlockOldMonth() {
+  try { const r = await api('/api/simulate/table-lock/cancel', { method: 'POST' });
+    toast('已释放 ' + r.cancelled + ' 个演示锁'); } catch (e) { toast(e.message); }
+  refresh();
+}
+function oldMonth() {
+  // 优先选仍挂接的非本月月份；都摘下时回退到归档月表
+  const cur = new Date().toISOString().slice(0, 7);
+  const months = state_snapshot.map(p => p.month).filter(m => m !== cur).sort();
+  if (months.length) return months[0];
+  const arch = [...document.querySelectorAll('#arch-month option')].map(o => o.value).sort();
+  return arch[0] || null;
 }
 async function queryOnline() {
   const r = await api('/api/logs/online?limit=15');
